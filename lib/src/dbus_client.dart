@@ -20,6 +20,7 @@ import 'dbus_peer.dart';
 import 'dbus_properties.dart';
 import 'dbus_read_buffer.dart';
 import 'dbus_signal.dart';
+import 'dbus_socket_writer.dart';
 import 'dbus_value.dart';
 import 'dbus_write_buffer.dart';
 import 'getuid.dart';
@@ -216,9 +217,13 @@ class DBusClosedException implements Exception {}
 class DBusClient {
   final DBusAddress _address;
   RawSocket? _socket;
+  DBusSocketWriter? _socketWriter;
+  StreamSubscription<String>? _authSubscription;
   var _socketClosed = false;
+  Object? _connectionError;
   final _readBuffer = DBusReadBuffer();
   final DBusAuthClient _authClient;
+  final _authBeginCompleter = Completer<void>();
   var _authComplete = false;
   Completer? _connectCompleter;
   var _lastSerial = 0;
@@ -285,6 +290,7 @@ class DBusClient {
 
   /// Terminates all active connections. If a client remains unclosed, the Dart process may not terminate.
   Future<void> close() async {
+    _terminateConnection(DBusClosedException());
     if (_nameAcquiredSubscription != null) {
       await _nameAcquiredSubscription?.cancel();
     }
@@ -297,6 +303,26 @@ class DBusClient {
     if (_socket != null) {
       await _socket?.close();
     }
+  }
+
+  // Fail waiters before cancelling subscriptions, which may await method calls.
+  void _terminateConnection(Object error, [StackTrace? stackTrace]) {
+    if (_socketClosed) {
+      return;
+    }
+    _socketClosed = true;
+    _connectionError = error;
+    _socketWriter?.abort(error, stackTrace);
+    var connectCompleter = _connectCompleter;
+    if (connectCompleter != null && !connectCompleter.isCompleted) {
+      connectCompleter.completeError(error, stackTrace);
+    }
+    for (var completer in _methodCalls.values) {
+      completer.completeError(error, stackTrace);
+    }
+    _methodCalls.clear();
+    unawaited(_authSubscription?.cancel());
+    unawaited(_socket?.close());
   }
 
   /// Gets the unique name this connection uses.
@@ -664,7 +690,7 @@ class DBusClient {
       required String name,
       Iterable<DBusValue> values = const []}) async {
     await _connect();
-    _sendSignal(destination != null ? DBusBusName(destination) : null, path,
+    await _sendSignal(destination != null ? DBusBusName(destination) : null, path,
         DBusInterfaceName(interface), DBusMemberName(name), values);
   }
 
@@ -789,36 +815,87 @@ class DBusClient {
         throw 'D-Bus address transport not supported: $_address';
     }
 
-    _socket = await RawSocket.connect(socketAddress, port);
-    _socket?.listen((event) {
-      if (event == RawSocketEvent.read) {
-        _readData();
-      } else if (event == RawSocketEvent.closed ||
-          event == RawSocketEvent.readClosed) {
-        _socketClosed = true;
-        _socket?.close();
+    if (_socketClosed) {
+      throw DBusClosedException();
+    }
+    var socket = await RawSocket.connect(socketAddress, port);
+    if (_socketClosed) {
+      await socket.close();
+      throw DBusClosedException();
+    }
+    _socket = socket;
+    _socketWriter = DBusSocketWriter(socket);
+    socket.listen((event) {
+      if (_socketClosed) {
+        return;
       }
-    }, onError: (error) {});
+      try {
+        if (event == RawSocketEvent.read) {
+          _readData();
+        } else if (event == RawSocketEvent.write) {
+          _socketWriter?.write();
+        } else if (event == RawSocketEvent.closed ||
+            event == RawSocketEvent.readClosed) {
+          _terminateConnection(DBusClosedException());
+        }
+      } catch (error, stackTrace) {
+        _terminateConnection(error, stackTrace);
+      }
+    }, onError: (Object error, StackTrace stackTrace) {
+      _terminateConnection(error, stackTrace);
+    }, onDone: () => _terminateConnection(DBusClosedException()));
   }
 
   /// Connects to the D-Bus server.
-  Future<void> _connect() async {
+  Future<void> _connect() {
+    if (_socketClosed) {
+      return Future.error(_connectionError ?? DBusClosedException());
+    }
     // If already connecting, wait for that to complete.
     if (_connectCompleter != null) {
-      return _connectCompleter?.future;
+      return _connectCompleter!.future;
     }
     var completer = _connectCompleter = Completer();
+    completer.future.ignore();
+    unawaited(_runConnect(completer));
+    return completer.future;
+  }
 
+  Future<void> _runConnect(Completer completer) async {
     try {
       await _openSocket();
-      _authClient.requests
-          .listen((message) => _socket?.write(utf8.encode('$message\r\n')));
-      await _authClient.done;
-      _authComplete = true;
-      if (!_authClient.isAuthenticated) {
-        await _socket?.close();
+      if (_socketClosed) {
         return;
       }
+      _authSubscription = _authClient.requests.listen((message) {
+        try {
+          _socketWriter!.add(utf8.encode('$message\r\n')).then((_) {
+            if (message == 'BEGIN' && !_authBeginCompleter.isCompleted) {
+              _authBeginCompleter.complete();
+            }
+          }, onError: (Object error, StackTrace stackTrace) {
+            _terminateConnection(error, stackTrace);
+          });
+        } catch (error, stackTrace) {
+          _terminateConnection(error, stackTrace);
+        }
+      }, onError: (Object error, StackTrace stackTrace) {
+        _terminateConnection(error, stackTrace);
+      });
+      await Future.any([_authClient.done, completer.future]);
+      if (_socketClosed) {
+        return;
+      }
+      if (!_authClient.isAuthenticated) {
+        _terminateConnection(DBusClosedException());
+        return;
+      }
+      // Auth requests are asynchronous: done can arrive before queued BEGIN.
+      await Future.any([_authBeginCompleter.future, completer.future]);
+      if (_socketClosed) {
+        return;
+      }
+      _authComplete = true;
 
       if (!_messageBus) {
         completer.complete();
@@ -836,12 +913,13 @@ class DBusClient {
           replySignature: DBusSignature('s'));
       _uniqueName = DBusBusName(result.returnValues[0].asString());
     } catch (error, stackTrace) {
-      // Fail the calls that wait for this connection, as it will not complete.
-      completer.future.ignore();
-      completer.completeError(error, stackTrace);
-      rethrow;
+      _terminateConnection(error, stackTrace);
+      return;
     }
 
+    if (_socketClosed) {
+      return;
+    }
     // Notify anyone else awaiting connection.
     completer.complete();
 
@@ -850,12 +928,12 @@ class DBusClient {
       var busName = DBusBusName(name);
       _nameOwners[busName] = _uniqueName!;
       _ownedNames.add(busName);
-    });
+    }, onError: (Object error) {});
     _nameLostSubscription = nameLost.listen((name) {
       var busName = DBusBusName(name);
       _nameOwners.remove(busName);
       _ownedNames.remove(busName);
-    });
+    }, onError: (Object error) {});
     _nameOwnerSubscription = nameOwnerChanged.listen((event) {
       var busName = DBusBusName(event.name);
       if (event.newOwner != null) {
@@ -863,7 +941,7 @@ class DBusClient {
       } else {
         _nameOwners.remove(busName);
       }
-    });
+    }, onError: (Object error) {});
   }
 
   /// Adds a rule to match which messages to receive.
@@ -967,7 +1045,7 @@ class DBusClient {
     }
 
     if (message.type == DBusMessageType.methodCall) {
-      _processMethodCall(message);
+      unawaited(_processMethodCall(message));
     } else if (message.type == DBusMessageType.methodReturn ||
         message.type == DBusMessageType.error) {
       _processMethodResponse(message);
@@ -1025,11 +1103,15 @@ class DBusClient {
       return;
     }
 
-    if (response is DBusMethodErrorResponse) {
-      _sendError(
-          message.serial, message.sender, response.errorName, response.values);
-    } else if (response is DBusMethodSuccessResponse) {
-      _sendReturn(message.serial, message.sender, response.values);
+    try {
+      if (response is DBusMethodErrorResponse) {
+        await _sendError(message.serial, message.sender, response.errorName,
+            response.values);
+      } else if (response is DBusMethodSuccessResponse) {
+        await _sendReturn(message.serial, message.sender, response.values);
+      }
+    } catch (error, stackTrace) {
+      _terminateConnection(error, stackTrace);
     }
   }
 
@@ -1116,6 +1198,7 @@ class DBusClient {
       var completer = Completer<DBusMethodResponse>();
       _methodCalls[serial] = completer;
       response = completer.future;
+      response.ignore();
     }
 
     var flags = <DBusMessageFlag>{};
@@ -1128,15 +1211,21 @@ class DBusClient {
     if (allowInteractiveAuthorization) {
       flags.add(DBusMessageFlag.allowInteractiveAuthorization);
     }
-    var message = DBusMessage(DBusMessageType.methodCall,
-        serial: _lastSerial,
-        destination: destination,
-        path: path,
-        interface: interface,
-        member: name,
-        values: values.toList(),
-        flags: flags);
-    _sendMessage(message);
+    try {
+      var message = DBusMessage(DBusMessageType.methodCall,
+          serial: serial,
+          destination: destination,
+          path: path,
+          interface: interface,
+          member: name,
+          values: values.toList(),
+          flags: flags);
+      await _sendMessage(message);
+    } catch (_) {
+      _methodCalls.remove(serial);
+      response.ignore();
+      rethrow;
+    }
 
     var r = await response;
     if (r is DBusMethodSuccessResponse) {
@@ -1191,7 +1280,7 @@ class DBusClient {
   }
 
   /// Sends a method return to the D-Bus server.
-  void _sendReturn(
+  Future<void> _sendReturn(
       int serial, DBusBusName? destination, Iterable<DBusValue> values) {
     _lastSerial++;
     var message = DBusMessage(DBusMessageType.methodReturn,
@@ -1199,11 +1288,11 @@ class DBusClient {
         replySerial: serial,
         destination: destination,
         values: values.toList());
-    _sendMessage(message);
+    return _sendMessage(message);
   }
 
   /// Sends an error to the D-Bus server.
-  void _sendError(int serial, DBusBusName? destination, String errorName,
+  Future<void> _sendError(int serial, DBusBusName? destination, String errorName,
       Iterable<DBusValue> values) {
     _lastSerial++;
     var message = DBusMessage(DBusMessageType.error,
@@ -1212,11 +1301,11 @@ class DBusClient {
         replySerial: serial,
         destination: destination,
         values: values.toList());
-    _sendMessage(message);
+    return _sendMessage(message);
   }
 
   /// Sends a signal to the D-Bus server.
-  void _sendSignal(
+  Future<void> _sendSignal(
       DBusBusName? destination,
       DBusObjectPath path,
       DBusInterfaceName interface,
@@ -1230,11 +1319,11 @@ class DBusClient {
         interface: interface,
         member: name,
         values: values.toList());
-    _sendMessage(message);
+    return _sendMessage(message);
   }
 
   /// Sends a message (method call/return/error/signal) to the D-Bus server.
-  void _sendMessage(DBusMessage message) {
+  Future<void> _sendMessage(DBusMessage message) {
     if (_socketClosed) {
       throw DBusClosedException();
     }
@@ -1242,18 +1331,23 @@ class DBusClient {
     var buffer = DBusWriteBuffer();
     buffer.writeMessage(message);
 
-    if (Platform.isWindows) {
-      _socket?.write(buffer.data);
-      return;
-    }
+    return _writeData(
+      buffer.data,
+      controlMessages: [
+        if (!Platform.isWindows && buffer.resourceHandles.isNotEmpty)
+          SocketControlMessage.fromHandles(buffer.resourceHandles),
+      ],
+    );
+  }
 
-    var controlMessages = <SocketControlMessage>[];
-    if (buffer.resourceHandles.isNotEmpty) {
-      controlMessages
-          .add(SocketControlMessage.fromHandles(buffer.resourceHandles));
+  Future<void> _writeData(List<int> data,
+      {List<SocketControlMessage> controlMessages = const []}) {
+    try {
+      return _socketWriter!.add(data, controlMessages: controlMessages);
+    } catch (error, stackTrace) {
+      _terminateConnection(error, stackTrace);
+      rethrow;
     }
-
-    _socket?.sendMessage(controlMessages, buffer.data);
   }
 
   @override
