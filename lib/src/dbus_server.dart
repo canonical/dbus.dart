@@ -1,11 +1,11 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
 import 'dbus_address.dart';
 import 'dbus_auth_server.dart';
 import 'dbus_bus_name.dart';
+import 'dbus_connection.dart';
 import 'dbus_error_name.dart';
 import 'dbus_interface_name.dart';
 import 'dbus_introspect.dart';
@@ -19,10 +19,8 @@ import 'dbus_object.dart';
 import 'dbus_object_tree.dart';
 import 'dbus_peer.dart';
 import 'dbus_properties.dart';
-import 'dbus_read_buffer.dart';
 import 'dbus_uuid.dart';
 import 'dbus_value.dart';
-import 'dbus_write_buffer.dart';
 import 'getuid.dart';
 
 /// Results of starting a service.
@@ -59,14 +57,12 @@ class _DBusRemoteClient {
   /// The server this client is connected to.
   DBusServer get server => serverSocket.server;
 
-  /// The socket this client is communicating on.
-  final RawSocket _socket;
-
-  /// Incoming data.
-  final _readBuffer = DBusReadBuffer();
+  /// Framing and transport for this client.
+  late final DBusConnection _connection;
 
   /// Authentication server.
-  final DBusAuthServer _authServer;
+  late final DBusAuthServer _authServer;
+  StreamSubscription<String>? _authSubscription;
 
   /// True when have received a Hello message.
   bool receivedHello = false;
@@ -77,19 +73,28 @@ class _DBusRemoteClient {
   /// Message match rules.
   final matchRules = <DBusMatchRule>[];
 
-  _DBusRemoteClient(this.serverSocket, this._socket, this.uniqueName)
-      : _authServer = DBusAuthServer(serverSocket.uuid, unixFdSupported: true) {
-    _authServer.responses
-        .listen((message) => _socket.write(utf8.encode('$message\r\n')));
-    _socket.listen((event) {
-      if (event == RawSocketEvent.read) {
-        _readData();
-      } else if (event == RawSocketEvent.closed ||
-          event == RawSocketEvent.readClosed) {
-        serverSocket._clientDisconnected(this);
-        _socket.close();
-      }
-    }, onError: (error) {});
+  _DBusRemoteClient(this.serverSocket, RawSocket socket, this.uniqueName) {
+    _connection = DBusConnection(socket,
+        onAuthLine: (line) {
+          _authServer.processRequest(line);
+          if (_authServer.isAuthenticated) {
+            _connection.beginMessages(
+                unixFdNegotiated: _authServer.negotiatedUnixFd);
+          }
+        },
+        onMessage: _processMessage,
+        onClosed: (error, stack) {
+          serverSocket._clientDisconnected(this);
+          unawaited(_authSubscription?.cancel());
+        });
+    _authServer = DBusAuthServer(serverSocket.uuid,
+        unixFdSupported: _connection.supportsUnixFd);
+    _authSubscription = _authServer.responses.listen((line) {
+      _connection.sendAuthLine(line).then((_) {},
+          onError: (Object error, StackTrace stack) =>
+              _connection.terminate(error, stack));
+    }, onError: (Object error, StackTrace stack) =>
+        _connection.terminate(error, stack));
   }
 
   /// True if this client has a rule that matches [message].
@@ -119,62 +124,14 @@ class _DBusRemoteClient {
 
   /// Send [message] to this client.
   void sendMessage(DBusMessage message) {
-    var buffer = DBusWriteBuffer();
-    buffer.writeMessage(message);
-    var controlMessages = <SocketControlMessage>[];
-    if (buffer.resourceHandles.isNotEmpty) {
-      controlMessages
-          .add(SocketControlMessage.fromHandles(buffer.resourceHandles));
-    }
-
-    _socket.sendMessage(controlMessages, buffer.data);
+    _connection.sendMessage(message).then((_) {},
+        onError: (Object error, StackTrace stack) =>
+            _connection.terminate(error, stack));
   }
 
-  Future<void> close() async {
-    await _socket.close();
-  }
+  Future<void> close() => _connection.close();
 
-  /// Reads incoming data from this D-Bus client.
-  void _readData() {
-    var message = _socket.readMessage();
-    if (message == null) {
-      return;
-    }
-    _readBuffer.writeBytes(message.data);
-    for (var message in message.controlMessages) {
-      _readBuffer.addResourceHandles(message.extractHandles());
-    }
-
-    var complete = false;
-    while (!complete) {
-      if (!_authServer.isAuthenticated) {
-        complete = _processAuth();
-      } else {
-        complete = _processMessages();
-      }
-      _readBuffer.flush();
-    }
-  }
-
-  /// Processes authentication messages received from the D-Bus client.
-  bool _processAuth() {
-    var line = _readBuffer.readLine();
-    if (line == null) {
-      return true;
-    }
-
-    _authServer.processRequest(line);
-    return false;
-  }
-
-  bool _processMessages() {
-    var start = _readBuffer.readOffset;
-    var message = _readBuffer.readMessage();
-    if (message == null) {
-      _readBuffer.readOffset = start;
-      return true;
-    }
-
+  void _processMessage(DBusMessage message) {
     // Ensure the sender field is set and is correct.
     var m = DBusMessage(message.type,
         flags: message.flags,
@@ -188,8 +145,6 @@ class _DBusRemoteClient {
         sender: uniqueName,
         values: message.values);
     server._processMessage(this, m);
-
-    return false;
   }
 
   @override
@@ -401,7 +356,7 @@ class DBusServer {
         member: DBusMemberName(name),
         values: values.toList());
     _nextSerial++;
-    for (var client in _clients) {
+    for (var client in _clients.toList()) {
       client.sendMessage(message);
     }
   }
@@ -543,7 +498,7 @@ class DBusServer {
       var targetClient = message.destination != null
           ? _messageBusObject!._getClientByName(message.destination!)
           : null;
-      for (var client in _clients) {
+      for (var client in _clients.toList()) {
         if (client == targetClient || client.matchMessage(message)) {
           client.sendMessage(message);
         }
@@ -1022,7 +977,10 @@ class _MessageBusObject extends DBusObject {
   void _releaseAllNames(_DBusRemoteClient client) {
     var names = _nameQueues.keys.toList();
     for (var name in names) {
-      var queue = _nameQueues[name]!;
+      var queue = _nameQueues[name];
+      if (queue == null) {
+        continue;
+      }
       var oldOwner = queue.owner;
       _removeRequest(name, client);
       _emitNameSignals(name, oldOwner);
