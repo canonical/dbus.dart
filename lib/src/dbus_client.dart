@@ -1,10 +1,10 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'dbus_address.dart';
 import 'dbus_auth_client.dart';
 import 'dbus_bus_name.dart';
+import 'dbus_connection.dart';
 import 'dbus_error_name.dart';
 import 'dbus_interface_name.dart';
 import 'dbus_introspectable.dart';
@@ -18,11 +18,8 @@ import 'dbus_object_manager.dart';
 import 'dbus_object_tree.dart';
 import 'dbus_peer.dart';
 import 'dbus_properties.dart';
-import 'dbus_read_buffer.dart';
 import 'dbus_signal.dart';
-import 'dbus_socket_writer.dart';
 import 'dbus_value.dart';
-import 'dbus_write_buffer.dart';
 import 'getuid.dart';
 
 /// Reply received when calling [DBusClient.requestName].
@@ -216,15 +213,12 @@ class DBusClosedException implements Exception {}
 /// A client connection to a D-Bus server.
 class DBusClient {
   final DBusAddress _address;
-  RawSocket? _socket;
-  DBusSocketWriter? _socketWriter;
+  DBusConnection? _connection;
   StreamSubscription<String>? _authSubscription;
   var _socketClosed = false;
   Object? _connectionError;
-  final _readBuffer = DBusReadBuffer();
   final DBusAuthClient _authClient;
   final _authBeginCompleter = Completer<void>();
-  var _authComplete = false;
   Completer? _connectCompleter;
   var _lastSerial = 0;
   final _methodCalls = <int, Completer<DBusMethodResponse>>{};
@@ -263,8 +257,11 @@ class DBusClient {
       DBusAuthClient? authClient})
       : _address = address,
         _messageBus = messageBus,
-        _authClient =
-            authClient ?? DBusAuthClient(allowAnonymous: allowAnonymous);
+        _authClient = authClient ??
+            DBusAuthClient(
+                allowAnonymous: allowAnonymous,
+                requestUnixFd: DBusConnection.unixFdAvailable &&
+                    address.transport == 'unix');
 
   /// Creates a new DBus client to communicate with the system bus.
   factory DBusClient.system({bool introspectable = true}) {
@@ -300,9 +297,7 @@ class DBusClient {
     if (_nameOwnerSubscription != null) {
       await _nameOwnerSubscription?.cancel();
     }
-    if (_socket != null) {
-      await _socket?.close();
-    }
+    await _connection?.close();
   }
 
   // Fail waiters before cancelling subscriptions, which may await method calls.
@@ -312,7 +307,6 @@ class DBusClient {
     }
     _socketClosed = true;
     _connectionError = error;
-    _socketWriter?.abort(error, stackTrace);
     var connectCompleter = _connectCompleter;
     if (connectCompleter != null && !connectCompleter.isCompleted) {
       connectCompleter.completeError(error, stackTrace);
@@ -322,7 +316,7 @@ class DBusClient {
     }
     _methodCalls.clear();
     unawaited(_authSubscription?.cancel());
-    unawaited(_socket?.close());
+    _connection?.terminate(error, stackTrace);
   }
 
   /// Gets the unique name this connection uses.
@@ -823,27 +817,13 @@ class DBusClient {
       await socket.close();
       throw DBusClosedException();
     }
-    _socket = socket;
-    _socketWriter = DBusSocketWriter(socket);
-    socket.listen((event) {
-      if (_socketClosed) {
-        return;
-      }
-      try {
-        if (event == RawSocketEvent.read) {
-          _readData();
-        } else if (event == RawSocketEvent.write) {
-          _socketWriter?.write();
-        } else if (event == RawSocketEvent.closed ||
-            event == RawSocketEvent.readClosed) {
-          _terminateConnection(DBusClosedException());
-        }
-      } catch (error, stackTrace) {
-        _terminateConnection(error, stackTrace);
-      }
-    }, onError: (Object error, StackTrace stackTrace) {
-      _terminateConnection(error, stackTrace);
-    }, onDone: () => _terminateConnection(DBusClosedException()));
+    _connection = DBusConnection(
+      socket,
+      onAuthLine: _authClient.processResponse,
+      onMessage: _processMessage,
+      onClosed: (error, stackTrace) =>
+          _terminateConnection(error ?? DBusClosedException(), stackTrace),
+    );
   }
 
   /// Connects to the D-Bus server.
@@ -869,7 +849,7 @@ class DBusClient {
       }
       _authSubscription = _authClient.requests.listen((message) {
         try {
-          _socketWriter!.add(utf8.encode('$message\r\n')).then((_) {
+          _connection!.sendAuthLine(message).then((_) {
             if (message == 'BEGIN' && !_authBeginCompleter.isCompleted) {
               _authBeginCompleter.complete();
             }
@@ -895,7 +875,7 @@ class DBusClient {
       if (_socketClosed) {
         return;
       }
-      _authComplete = true;
+      _connection!.beginMessages(unixFdNegotiated: _authClient.unixFdSupported);
 
       if (!_messageBus) {
         completer.complete();
@@ -984,66 +964,8 @@ class DBusClient {
     }
   }
 
-  /// Read incoming data from the D-Bus server.
-  void _readData() {
-    if (!_readFromSocket()) {
-      return;
-    }
-
-    var complete = false;
-    while (!complete) {
-      if (!_authComplete) {
-        complete = _processAuth();
-      } else {
-        complete = _processMessages();
-      }
-      _readBuffer.flush();
-    }
-  }
-
-  /// Read available data from the socket into the read buffer.
-  bool _readFromSocket() {
-    if (Platform.isWindows) {
-      final bytes = _socket?.read();
-      if (bytes == null) {
-        return false;
-      }
-      _readBuffer.writeBytes(bytes);
-      return true;
-    }
-
-    final socketMessage = _socket?.readMessage();
-    if (socketMessage == null) {
-      return false;
-    }
-
-    _readBuffer.writeBytes(socketMessage.data);
-    for (final controlMessage in socketMessage.controlMessages) {
-      _readBuffer.addResourceHandles(controlMessage.extractHandles());
-    }
-    return true;
-  }
-
-  /// Processes authentication messages received from the D-Bus server.
-  bool _processAuth() {
-    var line = _readBuffer.readLine();
-    if (line == null) {
-      return true;
-    }
-
-    _authClient.processResponse(line);
-    return false;
-  }
-
   /// Processes messages (method calls/returns/errors/signals) received from the D-Bus server.
-  bool _processMessages() {
-    var start = _readBuffer.readOffset;
-    var message = _readBuffer.readMessage();
-    if (message == null) {
-      _readBuffer.readOffset = start;
-      return true;
-    }
-
+  void _processMessage(DBusMessage message) {
     if (message.type == DBusMessageType.methodCall) {
       unawaited(_processMethodCall(message));
     } else if (message.type == DBusMessageType.methodReturn ||
@@ -1052,8 +974,6 @@ class DBusClient {
     } else if (message.type == DBusMessageType.signal) {
       _processSignal(message);
     }
-
-    return false;
   }
 
   /// Processes a method call from the D-Bus server.
@@ -1323,30 +1243,16 @@ class DBusClient {
   }
 
   /// Sends a message (method call/return/error/signal) to the D-Bus server.
-  Future<void> _sendMessage(DBusMessage message) {
+  Future<void> _sendMessage(DBusMessage message) async {
     if (_socketClosed) {
       throw DBusClosedException();
     }
 
-    var buffer = DBusWriteBuffer();
-    buffer.writeMessage(message);
-
-    return _writeData(
-      buffer.data,
-      controlMessages: [
-        if (!Platform.isWindows && buffer.resourceHandles.isNotEmpty)
-          SocketControlMessage.fromHandles(buffer.resourceHandles),
-      ],
-    );
-  }
-
-  Future<void> _writeData(List<int> data,
-      {List<SocketControlMessage> controlMessages = const []}) {
     try {
-      return _socketWriter!.add(data, controlMessages: controlMessages);
+      await _connection!.sendMessage(message);
     } catch (error, stackTrace) {
-      _terminateConnection(error, stackTrace);
-      rethrow;
+      // EOF can abort a queued send before its method response is awaited.
+      Error.throwWithStackTrace(_connectionError ?? error, stackTrace);
     }
   }
 
