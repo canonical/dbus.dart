@@ -105,7 +105,7 @@ class DBusAddress {
       }
 
       if (properties.containsKey(key)) {
-        throw FormatException("D-Bus address conatins duplicate key '$key'");
+        throw FormatException("D-Bus address contains duplicate key '$key'");
       }
       properties[key] = value;
     }
@@ -134,7 +134,7 @@ class DBusAddress {
     return utf8.decode(binaryValue);
   }
 
-  /// Encode an value, e.g. 'Hello World' -> 'Hello%20World'.
+  /// Encode a value, e.g. 'Hello World' -> 'Hello%20World'.
   static String? _encodeValue(String value) {
     var escapedValue = '';
     for (var byte in utf8.encode(value)) {

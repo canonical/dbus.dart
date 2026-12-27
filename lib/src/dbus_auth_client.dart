@@ -45,8 +45,8 @@ class DBusAuthClient {
   })  : _requestUnixFd = requestUnixFd,
         _allowAnonymous = allowAnonymous,
         _uid = uid {
-    // On start, end an empty byte, as this is required if sending the credentials as a socket control message.
-    // We rely on the server using SO_PEERCRED to check out credentials.
+    // On start, send an empty byte, as this is required if sending the credentials as a socket control message.
+    // We rely on the server using SO_PEERCRED to check our credentials.
     // Then request the supported mechanisms.
     _requestsController.onListen = () => _send('\x00AUTH');
   }

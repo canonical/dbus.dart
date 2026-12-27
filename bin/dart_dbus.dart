@@ -70,7 +70,7 @@ class GenerateRemoteObjectCommand extends Command {
 
 void main(List<String> args) async {
   var runner = CommandRunner('dart-dbus',
-      'A tool to generate Dart classes from D-Bus interface defintions.');
+      'A tool to generate Dart classes from D-Bus interface definitions.');
   runner.addCommand(GenerateObjectCommand());
   runner.addCommand(GenerateRemoteObjectCommand());
   await runner.run(args).catchError((error) {

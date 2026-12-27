@@ -44,7 +44,7 @@ class DBusPropertiesChangedSignal extends DBusSignal {
             values: signal.values);
 }
 
-/// Exception thrown when a D-Bus property returns a value that don't match the expected signature.
+/// Exception thrown when a D-Bus property returns a value that doesn't match the expected signature.
 class DBusPropertySignatureException implements Exception {
   /// The name of the property.
   final String propertyName;
@@ -74,7 +74,7 @@ class DBusRemoteObject {
   /// Stream of signals when the remote object indicates a property has changed.
   late final Stream<DBusPropertiesChangedSignal> propertiesChanged;
 
-  /// Creates an object that access accesses a remote D-Bus object using bus [name] with [path].
+  /// Creates an object that accesses a remote D-Bus object using bus [name] with [path].
   DBusRemoteObject(this.client, {required this.name, required this.path}) {
     var rawPropertiesChanged = DBusRemoteObjectSignalStream(
         object: this,
@@ -91,7 +91,7 @@ class DBusRemoteObject {
 
   /// Gets the introspection data for this object.
   ///
-  /// Throws [DBusServiceUnknownException] if there is the requested service is not available.
+  /// Throws [DBusServiceUnknownException] if the requested service is not available.
   /// Throws [DBusUnknownObjectException] if this object is not available.
   /// Throws [DBusUnknownInterfaceException] if introspection is not supported by this object.
   Future<DBusIntrospectNode> introspect() async {
@@ -111,7 +111,7 @@ class DBusRemoteObject {
   /// [DBusPropertySignatureException] if a property is returned that does not
   /// match the provided signature.
   ///
-  /// Throws [DBusServiceUnknownException] if there is the requested service is not available.
+  /// Throws [DBusServiceUnknownException] if the requested service is not available.
   /// Throws [DBusUnknownObjectException] if this object is not available.
   /// Throws [DBusUnknownInterfaceException] if properties are not supported by this object.
   /// Throws [DBusUnknownPropertyException] if the property doesn't exist.
@@ -134,7 +134,7 @@ class DBusRemoteObject {
 
   /// Gets the values of all the properties on this object.
   ///
-  /// Throws [DBusServiceUnknownException] if there is the requested service is not available.
+  /// Throws [DBusServiceUnknownException] if the requested service is not available.
   /// Throws [DBusUnknownObjectException] if this object is not available.
   /// Throws [DBusUnknownInterfaceException] if properties are not supported by this object.
   Future<Map<String, DBusValue>> getAllProperties(String interface) async {
@@ -150,7 +150,7 @@ class DBusRemoteObject {
 
   /// Sets a property on this object.
   ///
-  /// Throws [DBusServiceUnknownException] if there is the requested service is not available.
+  /// Throws [DBusServiceUnknownException] if the requested service is not available.
   /// Throws [DBusUnknownObjectException] if this object is not available.
   /// Throws [DBusUnknownInterfaceException] if properties are not supported by this object.
   /// Throws [DBusUnknownPropertyException] if the property doesn't exist.
@@ -173,7 +173,7 @@ class DBusRemoteObject {
   /// [DBusReplySignatureException] if the result is successful but the returned
   /// values do not match the provided signature.
   ///
-  /// Throws [DBusServiceUnknownException] if there is the requested service is not available.
+  /// Throws [DBusServiceUnknownException] if the requested service is not available.
   /// Throws [DBusUnknownObjectException] if this object is not available.
   /// Throws [DBusUnknownInterfaceException] if [interface] is not provided by this object.
   /// Throws [DBusUnknownMethodException] if the method with [name] is not available.
