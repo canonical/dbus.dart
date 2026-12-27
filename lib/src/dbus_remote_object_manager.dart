@@ -47,7 +47,7 @@ class DBusRemoteObjectManager extends DBusRemoteObject {
   /// The stream will contain [DBusPropertiesChangedSignal] and [DBusSignal] for all other signals on these objects.
   late final Stream<DBusSignal> signals;
 
-  /// Creates an object that access accesses a remote D-Bus object manager using bus [name] with [path].
+  /// Creates an object that accesses a remote D-Bus object manager using bus [name] with [path].
   /// Requires the remote object to implement the org.freedesktop.DBus.ObjectManager interface.
   DBusRemoteObjectManager(DBusClient client,
       {required String name, required DBusObjectPath path})
